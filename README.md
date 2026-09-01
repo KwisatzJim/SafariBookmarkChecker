@@ -21,3 +21,7 @@ The project targets macOS 15 or later and uses App Sandbox with access limited t
 ## Distribution
 
 A free Apple Account can be used for personal development and testing through Xcode. Developer ID signing and notarization for distribution to other people require active Apple Developer Program membership.
+
+<img width="1590" height="827" alt="Screenshot 2026-09-01 at 6 18 56 PM" src="https://github.com/user-attachments/assets/2b4ea0a0-7712-4cb5-af70-25e616f701ba" />
+
+<img width="1590" height="827" alt="Screenshot 2026-09-01 at 6 19 29 PM" src="https://github.com/user-attachments/assets/07a83b20-b0b1-4474-b517-85e0192cede9" />
