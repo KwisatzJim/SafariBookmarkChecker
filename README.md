@@ -6,9 +6,18 @@ A native macOS utility for reviewing bookmarks exported from Safari. It checks l
 
 1. In Safari, export your bookmarks as an HTML file.
 2. Open that exported file in Safari Bookmark Checker.
-3. Check, search, filter, edit, or delete bookmarks in the working copy.
+3. Check, search, and filter bookmarks. Double-click an address to open it in Safari for verification; use the Bookmark menu to edit or delete selected bookmarks.
 4. Export a new file with **File > Export Cleaned File**.
 5. Reopen the cleaned file in the checker and verify the result before importing it into Safari.
+
+## Review tools
+
+- Click the Name, Address, Folder, Status, or Last Checked heading to sort the table.
+- Press Return to open the selected bookmark in Safari, Command-E to edit it, or Delete to remove it from the working copy.
+- Use Command-Z and Shift-Command-Z to undo and redo edits or deletions.
+- Check results and their timestamps are restored when the same exported bookmark file is reopened.
+- After checking links, use the Delete-column checkboxes to mark any unwanted bookmarks, then click **Delete Selected**. The app asks for confirmation before changing the working copy.
+- Before saving, the export review lists every edited and deleted bookmark.
 
 The app never modifies Safari's live bookmarks or the original export. Safari adds imported bookmarks to the existing collection, so keep the original export as a backup and review the cleaned file before importing it.
 

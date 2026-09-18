@@ -68,7 +68,7 @@ private struct HTTPResult {
     let finalURL: URL
 }
 
-enum BookmarkCheckResult: Equatable, Sendable {
+enum BookmarkCheckResult: Codable, Equatable, Sendable {
     case working(statusCode: Int)
     case redirected(statusCode: Int, destination: URL)
     case restricted(statusCode: Int)

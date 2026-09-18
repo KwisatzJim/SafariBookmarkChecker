@@ -54,11 +54,23 @@ private struct BookmarkHTMLExporter {
                 continue
             }
 
+            let attributeQuote: Character = if
+                let quoteRange = Range(match.range(at: 1), in: html),
+                let quote = html[quoteRange].first
+            {
+                quote
+            } else {
+                "\""
+            }
+
             if let titleRange = Range(match.range(at: 3), in: html) {
                 html.replaceSubrange(titleRange, with: escapeText(bookmark.title))
             }
             if let addressRange = Range(match.range(at: 2), in: html) {
-                html.replaceSubrange(addressRange, with: escapeAttribute(bookmark.url.absoluteString))
+                html.replaceSubrange(
+                    addressRange,
+                    with: escapeAttribute(bookmark.url.absoluteString, quotedBy: attributeQuote)
+                )
             }
         }
 
@@ -75,8 +87,12 @@ private struct BookmarkHTMLExporter {
             .replacingOccurrences(of: ">", with: "&gt;")
     }
 
-    private func escapeAttribute(_ value: String) -> String {
-        escapeText(value).replacingOccurrences(of: "\"", with: "&quot;")
+    private func escapeAttribute(_ value: String, quotedBy quote: Character) -> String {
+        let escaped = escapeText(value)
+        if quote == "'" {
+            return escaped.replacingOccurrences(of: "'", with: "&#39;")
+        }
+        return escaped.replacingOccurrences(of: "\"", with: "&quot;")
     }
 
     private enum ExportError: LocalizedError {

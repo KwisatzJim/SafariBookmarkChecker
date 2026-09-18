@@ -51,6 +51,23 @@ final class BookmarkRoundTripTests: XCTestCase {
         XCTAssertEqual(reparsed.map(\.url), original.map(\.url))
     }
 
+    func testExporterEscapesApostropheInSingleQuotedAddress() throws {
+        let originalData = Data("<DL><DT><A HREF='https://example.com/old'>Old</A></DL>".utf8)
+        let original = try BookmarkHTMLParser().parse(originalData)
+        var edited = original
+        edited[0].url = try XCTUnwrap(URL(string: "https://example.com/person's-page"))
+
+        let document = try BookmarkHTMLDocument(
+            originalData: originalData,
+            originalBookmarks: original,
+            editedBookmarks: edited
+        )
+        let output = try XCTUnwrap(String(data: document.data, encoding: .utf8))
+
+        XCTAssertTrue(output.contains("HREF='https://example.com/person&#39;s-page'"))
+        XCTAssertEqual(try BookmarkHTMLParser().parse(document.data)[0].url, edited[0].url)
+    }
+
     func testParserReadsNestedFolderPaths() throws {
         let nestedHTML = """
         <!DOCTYPE NETSCAPE-Bookmark-file-1>
@@ -83,6 +100,27 @@ final class BookmarkRoundTripTests: XCTestCase {
         XCTAssertEqual(counts[bookmarks[0].id], 2)
         XCTAssertEqual(counts[bookmarks[1].id], 2)
         XCTAssertNil(counts[bookmarks[2].id])
+    }
+
+    func testCheckResultsCanBePersistedAndRestored() throws {
+        let results: [BookmarkCheckResult] = [
+            .working(statusCode: 200),
+            .redirected(
+                statusCode: 301,
+                destination: try XCTUnwrap(URL(string: "https://example.com/new"))
+            ),
+            .restricted(statusCode: 403),
+            .broken(statusCode: 404),
+            .rateLimited,
+            .serverError(statusCode: 503),
+            .timedOut,
+            .networkError("Offline")
+        ]
+
+        let encoded = try JSONEncoder().encode(results)
+        let restored = try JSONDecoder().decode([BookmarkCheckResult].self, from: encoded)
+
+        XCTAssertEqual(restored, results)
     }
 
     private let sampleHTML = """

@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -50,6 +51,7 @@ struct WelcomeView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .frame(minWidth: 1_180, minHeight: 560)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .fileImporter(
             isPresented: $isChoosingFile,
@@ -118,6 +120,7 @@ private struct BookmarkListView: View {
     let chooseDifferentFile: () -> Void
     @State private var bookmarks: [Bookmark]
     @State private var selectedBookmarkIDs: Set<Bookmark.ID> = []
+    @State private var bookmarksMarkedForDeletion: Set<Bookmark.ID> = []
     @State private var bookmarkBeingEdited: Bookmark?
     @State private var bookmarksPendingDeletion: [Bookmark] = []
     @State private var filter: BookmarkFilter = .all
@@ -125,6 +128,7 @@ private struct BookmarkListView: View {
     @State private var folderSelection: FolderSelection = .all
     @State private var duplicateCounts: [Bookmark.ID: Int]
     @State private var checkResults: [Bookmark.ID: BookmarkCheckResult] = [:]
+    @State private var lastCheckedDates: [Bookmark.ID: Date] = [:]
     @State private var checkingBookmarkIDs: Set<Bookmark.ID> = []
     @State private var completedCheckCount = 0
     @State private var checkTotalCount = 0
@@ -134,9 +138,16 @@ private struct BookmarkListView: View {
     @State private var exportDocument: BookmarkHTMLDocument?
     @State private var isExporting = false
     @State private var exportError: String?
+    @State private var openInSafariError: String?
     @State private var exportReceipt: ExportReceipt?
     @State private var hasUnexportedChanges = false
+    @State private var lastExportedBookmarks: [Bookmark]
     @State private var isConfirmingDiscard = false
+    @State private var undoHistory: [BookmarkListSnapshot] = []
+    @State private var redoHistory: [BookmarkListSnapshot] = []
+    @State private var sortOrder = [KeyPathComparator(\BookmarkTableRow.title)]
+    @State private var isReviewingExport = false
+    private let checkResultCache: BookmarkCheckResultCache
 
     private var selectedBookmark: Bookmark? {
         guard selectedBookmarkIDs.count == 1, let selectedID = selectedBookmarkIDs.first else {
@@ -171,13 +182,41 @@ private struct BookmarkListView: View {
         }
     }
 
+    private var tableRows: [BookmarkTableRow] {
+        filteredBookmarks.map { bookmark in
+            BookmarkTableRow(
+                bookmark: bookmark,
+                result: checkResults[bookmark.id],
+                lastChecked: lastCheckedDates[bookmark.id],
+                duplicateCount: duplicateCounts[bookmark.id]
+            )
+        }
+        .sorted(using: sortOrder)
+    }
+
     init(importedFile: ImportedFile, chooseDifferentFile: @escaping () -> Void) {
         self.importedFile = importedFile
         self.chooseDifferentFile = chooseDifferentFile
+        let cache = BookmarkCheckResultCache(fileData: importedFile.originalData)
+        let cachedRecords = cache.load()
+        var initialResults: [Bookmark.ID: BookmarkCheckResult] = [:]
+        var initialDates: [Bookmark.ID: Date] = [:]
+        for bookmark in importedFile.bookmarks {
+            guard
+                let sourceIndex = bookmark.sourceIndex,
+                let record = cachedRecords[sourceIndex]
+            else { continue }
+            initialResults[bookmark.id] = record.result
+            initialDates[bookmark.id] = record.checkedAt
+        }
+        checkResultCache = cache
         _bookmarks = State(initialValue: importedFile.bookmarks)
+        _lastExportedBookmarks = State(initialValue: importedFile.bookmarks)
         _duplicateCounts = State(
             initialValue: BookmarkDuplicateDetector().duplicateCounts(for: importedFile.bookmarks)
         )
+        _checkResults = State(initialValue: initialResults)
+        _lastCheckedDates = State(initialValue: initialDates)
     }
 
     var body: some View {
@@ -214,9 +253,21 @@ private struct BookmarkListView: View {
                 .frame(width: 150)
 
                 Menu("Bookmark") {
+                    Button("Undo") {
+                        undoLastChange()
+                    }
+                    .disabled(undoHistory.isEmpty || isChecking)
+
+                    Button("Redo") {
+                        redoLastChange()
+                    }
+                    .disabled(redoHistory.isEmpty || isChecking)
+
+                    Divider()
+
                     Button("Open in Safari") {
                         if let selectedBookmark {
-                            NSWorkspace.shared.open(selectedBookmark.url)
+                            openInSafari(selectedBookmark)
                         }
                     }
                     .disabled(selectedBookmark == nil)
@@ -260,7 +311,7 @@ private struct BookmarkListView: View {
 
                 Menu("File") {
                     Button("Export Cleaned File…") {
-                        prepareExport()
+                        isReviewingExport = true
                     }
                     .disabled(isChecking)
 
@@ -269,6 +320,12 @@ private struct BookmarkListView: View {
                     }
                     .disabled(isChecking)
                 }
+
+                Button(deleteSelectedButtonTitle, role: .destructive) {
+                    requestDeletionOfMarkedBookmarks()
+                }
+                .disabled(bookmarksMarkedForDeletion.isEmpty || isChecking)
+                .help("Delete the bookmarks checked in the Delete column")
                 }
                 .padding()
 
@@ -294,31 +351,62 @@ private struct BookmarkListView: View {
 
                 Divider()
 
-                Table(filteredBookmarks, selection: $selectedBookmarkIDs) {
-                TableColumn("Name") { bookmark in
-                    Text(bookmark.title)
+                Table(tableRows, selection: $selectedBookmarkIDs, sortOrder: $sortOrder) {
+                TableColumn("Delete") { row in
+                    Toggle(
+                        "Mark \(row.title) for deletion",
+                        isOn: deletionMarkBinding(for: row.id)
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.checkbox)
+                    .disabled(row.result == nil || checkingBookmarkIDs.contains(row.id))
+                    .help(row.result == nil
+                          ? "Check this bookmark before marking it for deletion"
+                          : "Mark this bookmark for deletion")
+                }
+                .width(min: 48, ideal: 48, max: 56)
+
+                TableColumn("Name", value: \BookmarkTableRow.title) { row in
+                    Text(row.title)
                         .lineLimit(1)
                 }
                 .width(min: 180, ideal: 260)
 
-                TableColumn("Address") { bookmark in
-                    Text(bookmark.url.absoluteString)
-                        .foregroundStyle(.secondary)
+                TableColumn("Address", value: \BookmarkTableRow.address) { row in
+                    Text(row.address)
+                        .foregroundStyle(.blue)
                         .lineLimit(1)
-                        .textSelection(.enabled)
+                        .contentShape(Rectangle())
+                        .help("Double-click to open in Safari")
+                        .onTapGesture(count: 2) {
+                            openInSafari(row.bookmark)
+                        }
                 }
                 .width(min: 300, ideal: 440)
 
-                TableColumn("Status") { bookmark in
+                TableColumn("Folder", value: \BookmarkTableRow.folder) { row in
+                    Text(row.folder)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .width(min: 120, ideal: 180)
+
+                TableColumn("Status", value: \BookmarkTableRow.statusSortKey) { row in
                     BookmarkStatusView(
-                        result: checkResults[bookmark.id],
-                        isChecking: checkingBookmarkIDs.contains(bookmark.id)
+                        result: row.result,
+                        isChecking: checkingBookmarkIDs.contains(row.id)
                     )
                 }
                 .width(min: 130, ideal: 170)
 
-                TableColumn("Duplicates") { bookmark in
-                    if let count = duplicateCounts[bookmark.id] {
+                TableColumn("Last Checked", value: \BookmarkTableRow.lastCheckedSortValue) { row in
+                    Text(row.lastCheckedText)
+                        .foregroundStyle(.secondary)
+                }
+                .width(min: 110, ideal: 145)
+
+                TableColumn("Duplicates") { row in
+                    if let count = row.duplicateCount {
                         Label("\(count) copies", systemImage: "square.on.square")
                             .foregroundStyle(.orange)
                     } else {
@@ -329,6 +417,9 @@ private struct BookmarkListView: View {
                 .width(min: 90, ideal: 110)
                 }
                 .id(tablePresentationID)
+                .onDeleteCommand {
+                    requestDeletionOfSelection()
+                }
             }
         }
         .sheet(item: $bookmarkBeingEdited) { bookmark in
@@ -337,6 +428,14 @@ private struct BookmarkListView: View {
                 bookmarkBeingEdited = nil
             } onCancel: {
                 bookmarkBeingEdited = nil
+            }
+        }
+        .sheet(isPresented: $isReviewingExport) {
+            ExportReviewView(summary: exportChangeSummary) {
+                isReviewingExport = false
+            } onExport: {
+                isReviewingExport = false
+                prepareExport()
             }
         }
         .alert(
@@ -371,6 +470,7 @@ private struct BookmarkListView: View {
             switch result {
             case .success(let url):
                 hasUnexportedChanges = false
+                lastExportedBookmarks = bookmarks
                 exportReceipt = makeExportReceipt(filename: url.lastPathComponent)
             case .failure(let error):
                 exportError = error.localizedDescription
@@ -381,6 +481,11 @@ private struct BookmarkListView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(exportError ?? "An unknown error occurred.")
+        }
+        .alert("Couldn’t Open Safari", isPresented: openInSafariErrorIsPresented) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(openInSafariError ?? "An unknown error occurred.")
         }
         .alert(
             "Cleaned File Exported",
@@ -406,6 +511,17 @@ private struct BookmarkListView: View {
             UnexportedChangesTracker.shared.hasChanges = hasUnexportedChanges
         }
         .background(WindowCloseGuard())
+        .modifier(BookmarkCommandHandler(
+            undo: { if !isChecking { undoLastChange() } },
+            redo: { if !isChecking { redoLastChange() } },
+            open: {
+                if let selectedBookmark { openInSafari(selectedBookmark) }
+            },
+            edit: {
+                if !isChecking { bookmarkBeingEdited = selectedBookmark }
+            },
+            delete: requestDeletionOfSelection
+        ))
     }
 
     private func checkSelectedBookmark() {
@@ -414,8 +530,30 @@ private struct BookmarkListView: View {
 
         Task {
             let result = await BookmarkValidator().check(selectedBookmark)
-            checkResults[selectedBookmark.id] = result
+            storeCheckResult(result, for: selectedBookmark, checkedAt: Date())
             checkingBookmarkIDs.remove(selectedBookmark.id)
+        }
+    }
+
+    private func openInSafari(_ bookmark: Bookmark) {
+        guard let safariURL = NSWorkspace.shared.urlForApplication(
+            withBundleIdentifier: "com.apple.Safari"
+        ) else {
+            openInSafariError = "Safari could not be found on this Mac."
+            return
+        }
+
+        let configuration = NSWorkspace.OpenConfiguration()
+        NSWorkspace.shared.open(
+            [bookmark.url],
+            withApplicationAt: safariURL,
+            configuration: configuration
+        ) { _, error in
+            if let error {
+                Task { @MainActor in
+                    openInSafariError = error.localizedDescription
+                }
+            }
         }
     }
 
@@ -426,6 +564,7 @@ private struct BookmarkListView: View {
         isCheckingAll = true
         isCancellingBatch = false
         checkingBookmarkIDs = Set(bookmarksToCheck.map(\.id))
+        let bookmarksByID = Dictionary(uniqueKeysWithValues: bookmarksToCheck.map { ($0.id, $0) })
 
         batchCheckTask = Task {
             let batchSize = 6
@@ -448,7 +587,9 @@ private struct BookmarkListView: View {
                             group.cancelAll()
                             break
                         }
-                        checkResults[bookmarkID] = result
+                        if let bookmark = bookmarksByID[bookmarkID] {
+                            storeCheckResult(result, for: bookmark, checkedAt: Date())
+                        }
                         checkingBookmarkIDs.remove(bookmarkID)
                         completedCheckCount += 1
                     }
@@ -474,8 +615,14 @@ private struct BookmarkListView: View {
 
         let existingBookmark = bookmarks[index]
         guard existingBookmark != updatedBookmark else { return }
+        recordUndoPoint()
         bookmarks[index] = updatedBookmark
         checkResults.removeValue(forKey: updatedBookmark.id)
+        lastCheckedDates.removeValue(forKey: updatedBookmark.id)
+        bookmarksMarkedForDeletion.remove(updatedBookmark.id)
+        if let sourceIndex = updatedBookmark.sourceIndex {
+            checkResultCache.remove(sourceIndex: sourceIndex)
+        }
         hasUnexportedChanges = true
         refreshDuplicateCounts()
     }
@@ -538,16 +685,116 @@ private struct BookmarkListView: View {
     }
 
     private func deletePendingBookmarks() {
+        recordUndoPoint()
         let deletedIDs = Set(bookmarksPendingDeletion.map(\.id))
         bookmarks.removeAll { deletedIDs.contains($0.id) }
         for bookmarkID in deletedIDs {
             checkResults.removeValue(forKey: bookmarkID)
+            lastCheckedDates.removeValue(forKey: bookmarkID)
             checkingBookmarkIDs.remove(bookmarkID)
         }
         selectedBookmarkIDs = []
+        bookmarksMarkedForDeletion.subtract(deletedIDs)
         bookmarksPendingDeletion = []
         hasUnexportedChanges = true
         refreshDuplicateCounts()
+    }
+
+    private func requestDeletionOfSelection() {
+        guard !selectedBookmarkIDs.isEmpty, !isChecking else { return }
+        bookmarksPendingDeletion = bookmarks.filter { selectedBookmarkIDs.contains($0.id) }
+    }
+
+    private var deleteSelectedButtonTitle: String {
+        guard !bookmarksMarkedForDeletion.isEmpty else { return "Delete Selected" }
+        return "Delete Selected (\(bookmarksMarkedForDeletion.count))"
+    }
+
+    private func deletionMarkBinding(for bookmarkID: Bookmark.ID) -> Binding<Bool> {
+        Binding(
+            get: { bookmarksMarkedForDeletion.contains(bookmarkID) },
+            set: { isMarked in
+                if isMarked {
+                    bookmarksMarkedForDeletion.insert(bookmarkID)
+                } else {
+                    bookmarksMarkedForDeletion.remove(bookmarkID)
+                }
+            }
+        )
+    }
+
+    private func requestDeletionOfMarkedBookmarks() {
+        guard !bookmarksMarkedForDeletion.isEmpty, !isChecking else { return }
+        bookmarksPendingDeletion = bookmarks.filter {
+            bookmarksMarkedForDeletion.contains($0.id)
+        }
+    }
+
+    private func recordUndoPoint() {
+        undoHistory.append(currentSnapshot)
+        if undoHistory.count > 100 {
+            undoHistory.removeFirst(undoHistory.count - 100)
+        }
+        redoHistory = []
+    }
+
+    private var currentSnapshot: BookmarkListSnapshot {
+        BookmarkListSnapshot(
+            bookmarks: bookmarks,
+            checkResults: checkResults,
+            lastCheckedDates: lastCheckedDates
+        )
+    }
+
+    private func undoLastChange() {
+        guard let snapshot = undoHistory.popLast() else { return }
+        redoHistory.append(currentSnapshot)
+        restore(snapshot)
+    }
+
+    private func redoLastChange() {
+        guard let snapshot = redoHistory.popLast() else { return }
+        undoHistory.append(currentSnapshot)
+        restore(snapshot)
+    }
+
+    private func restore(_ snapshot: BookmarkListSnapshot) {
+        bookmarks = snapshot.bookmarks
+        checkResults = snapshot.checkResults
+        lastCheckedDates = snapshot.lastCheckedDates
+        hasUnexportedChanges = snapshot.bookmarks != lastExportedBookmarks
+        selectedBookmarkIDs = []
+        bookmarksMarkedForDeletion.formIntersection(Set(bookmarks.map(\.id)))
+        bookmarksPendingDeletion = []
+        refreshDuplicateCounts()
+        synchronizeCheckResultCache()
+    }
+
+    private func storeCheckResult(
+        _ result: BookmarkCheckResult,
+        for bookmark: Bookmark,
+        checkedAt: Date
+    ) {
+        checkResults[bookmark.id] = result
+        lastCheckedDates[bookmark.id] = checkedAt
+        guard let sourceIndex = bookmark.sourceIndex else { return }
+        checkResultCache.store(
+            BookmarkCheckRecord(result: result, checkedAt: checkedAt),
+            sourceIndex: sourceIndex
+        )
+    }
+
+    private func synchronizeCheckResultCache() {
+        var records: [Int: BookmarkCheckRecord] = [:]
+        for bookmark in bookmarks {
+            guard
+                let sourceIndex = bookmark.sourceIndex,
+                let result = checkResults[bookmark.id],
+                let checkedAt = lastCheckedDates[bookmark.id]
+            else { continue }
+            records[sourceIndex] = BookmarkCheckRecord(result: result, checkedAt: checkedAt)
+        }
+        checkResultCache.replace(with: records)
     }
 
     private var exportFilename: String {
@@ -559,6 +806,13 @@ private struct BookmarkListView: View {
         Binding(
             get: { exportError != nil },
             set: { if !$0 { exportError = nil } }
+        )
+    }
+
+    private var openInSafariErrorIsPresented: Binding<Bool> {
+        Binding(
+            get: { openInSafariError != nil },
+            set: { if !$0 { openInSafariError = nil } }
         )
     }
 
@@ -617,6 +871,215 @@ private struct BookmarkListView: View {
             editedCount: editedCount,
             deletedCount: max(0, deletedCount)
         )
+    }
+
+    private var exportChangeSummary: ExportChangeSummary {
+        let currentBySourceIndex = Dictionary(uniqueKeysWithValues: bookmarks.compactMap { bookmark in
+            bookmark.sourceIndex.map { ($0, bookmark) }
+        })
+        var edited: [ExportChange] = []
+        var deleted: [ExportChange] = []
+
+        for original in importedFile.bookmarks {
+            guard let sourceIndex = original.sourceIndex else { continue }
+            guard let current = currentBySourceIndex[sourceIndex] else {
+                deleted.append(ExportChange(
+                    title: original.title,
+                    detail: original.url.absoluteString
+                ))
+                continue
+            }
+            if current.title != original.title || current.url != original.url {
+                edited.append(ExportChange(
+                    title: current.title,
+                    detail: "\(original.url.absoluteString) → \(current.url.absoluteString)"
+                ))
+            }
+        }
+
+        return ExportChangeSummary(
+            retainedCount: bookmarks.count,
+            edited: edited,
+            deleted: deleted
+        )
+    }
+}
+
+private struct BookmarkListSnapshot {
+    let bookmarks: [Bookmark]
+    let checkResults: [Bookmark.ID: BookmarkCheckResult]
+    let lastCheckedDates: [Bookmark.ID: Date]
+}
+
+private struct BookmarkCommandHandler: ViewModifier {
+    let undo: () -> Void
+    let redo: () -> Void
+    let open: () -> Void
+    let edit: () -> Void
+    let delete: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onReceive(NotificationCenter.default.publisher(for: .bookmarkUndoRequested)) { _ in
+                undo()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .bookmarkRedoRequested)) { _ in
+                redo()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .bookmarkOpenRequested)) { _ in
+                open()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .bookmarkEditRequested)) { _ in
+                edit()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .bookmarkDeleteRequested)) { _ in
+                delete()
+            }
+    }
+}
+
+private struct BookmarkCheckRecord: Codable {
+    let result: BookmarkCheckResult
+    let checkedAt: Date
+}
+
+private struct BookmarkCheckResultCache {
+    private let defaultsKey: String
+
+    init(fileData: Data) {
+        let digest = SHA256.hash(data: fileData)
+        let fingerprint = digest.map { String(format: "%02x", $0) }.joined()
+        defaultsKey = "bookmark-check-results.\(fingerprint)"
+    }
+
+    func load() -> [Int: BookmarkCheckRecord] {
+        guard
+            let data = UserDefaults.standard.data(forKey: defaultsKey),
+            let records = try? JSONDecoder().decode([Int: BookmarkCheckRecord].self, from: data)
+        else { return [:] }
+        return records
+    }
+
+    func store(_ record: BookmarkCheckRecord, sourceIndex: Int) {
+        var records = load()
+        records[sourceIndex] = record
+        replace(with: records)
+    }
+
+    func remove(sourceIndex: Int) {
+        var records = load()
+        records.removeValue(forKey: sourceIndex)
+        replace(with: records)
+    }
+
+    func replace(with records: [Int: BookmarkCheckRecord]) {
+        guard let data = try? JSONEncoder().encode(records) else { return }
+        UserDefaults.standard.set(data, forKey: defaultsKey)
+    }
+}
+
+private struct BookmarkTableRow: Identifiable {
+    let bookmark: Bookmark
+    let result: BookmarkCheckResult?
+    let lastChecked: Date?
+    let duplicateCount: Int?
+
+    var id: Bookmark.ID { bookmark.id }
+    var title: String { bookmark.title }
+    var address: String { bookmark.url.absoluteString }
+    var folder: String {
+        bookmark.folderPath.isEmpty ? "No Folder" : bookmark.folderPath.joined(separator: " › ")
+    }
+    var statusSortKey: String { result?.label ?? "Not checked" }
+    var lastCheckedSortValue: Date { lastChecked ?? .distantPast }
+    var lastCheckedText: String {
+        guard let lastChecked else { return "—" }
+        return lastChecked.formatted(date: .abbreviated, time: .shortened)
+    }
+}
+
+private struct ExportChange: Identifiable {
+    let id = UUID()
+    let title: String
+    let detail: String
+}
+
+private struct ExportChangeSummary {
+    let retainedCount: Int
+    let edited: [ExportChange]
+    let deleted: [ExportChange]
+
+    var hasChanges: Bool { !edited.isEmpty || !deleted.isEmpty }
+}
+
+private struct ExportReviewView: View {
+    let summary: ExportChangeSummary
+    let onCancel: () -> Void
+    let onExport: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Review Export")
+                .font(.title2.bold())
+
+            Text("The cleaned file will contain \(summary.retainedCount) bookmarks. Your original export and Safari bookmarks will not be changed.")
+                .foregroundStyle(.secondary)
+
+            if summary.hasChanges {
+                List {
+                    if !summary.edited.isEmpty {
+                        Section("Edited (\(summary.edited.count))") {
+                            ForEach(summary.edited) { change in
+                                ChangeReviewRow(change: change)
+                            }
+                        }
+                    }
+                    if !summary.deleted.isEmpty {
+                        Section("Deleted (\(summary.deleted.count))") {
+                            ForEach(summary.deleted) { change in
+                                ChangeReviewRow(change: change)
+                            }
+                        }
+                    }
+                }
+                .frame(minHeight: 260)
+            } else {
+                ContentUnavailableView(
+                    "No Changes",
+                    systemImage: "checkmark.circle",
+                    description: Text("The exported file will contain the same bookmarks as the imported file.")
+                )
+                .frame(minHeight: 220)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel, action: onCancel)
+                    .keyboardShortcut(.cancelAction)
+                Button("Export…", action: onExport)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 680)
+        .frame(minHeight: 420)
+    }
+}
+
+private struct ChangeReviewRow: View {
+    let change: ExportChange
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(change.title)
+                .font(.headline)
+            Text(change.detail)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        }
+        .padding(.vertical, 3)
     }
 }
 
