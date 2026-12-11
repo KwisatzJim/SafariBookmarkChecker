@@ -16,6 +16,7 @@ A native macOS utility for reviewing bookmarks exported from Safari. It checks l
 - Press Return to open the selected bookmark in Safari, Command-E to edit it, or Delete to remove it from the working copy.
 - Use Command-Z and Shift-Command-Z to undo and redo edits or deletions.
 - Check results and their timestamps are restored when the same exported bookmark file is reopened.
+- Link checks confirm a HEAD 404 with a GET request and classify the response from its headers without downloading the whole page or file.
 - After checking links, use the Delete-column checkboxes to mark any unwanted bookmarks, then click **Delete Selected**. The app asks for confirmation before changing the working copy.
 - Before saving, the export review lists every edited and deleted bookmark.
 
@@ -26,6 +27,9 @@ The app never modifies Safari's live bookmarks or the original export. Safari ad
 Open `SafariBookmarkChecker.xcodeproj` in Xcode. Use **Product > Run** to develop, **Product > Test** to run the automated tests, or **Product > Archive** to prepare a standalone build.
 
 The project targets macOS 15 or later and uses App Sandbox with access limited to files selected by the user and outbound network requests.
+
+To check the HTTP probe separately, run `python3 -B Tests/run-bookmark-probe-validation.py`.
+The fixture uses a loopback server and temporary build files.
 
 ## Distribution
 
